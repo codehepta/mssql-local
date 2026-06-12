@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+STATE_DIR="${MSSQL_LOCAL_STATE_DIR:-$HOME/.local/share/mssql-local}"
+INSTANCES_DIR="$STATE_DIR/instances"
+IMAGE="${MSSQL_LOCAL_IMAGE:-mcr.microsoft.com/mssql/server:2022-latest}"
+PLATFORM="${MSSQL_LOCAL_PLATFORM:-linux/amd64}"
+PORT_START="${MSSQL_LOCAL_PORT_START:-14333}"
+PORT_END="${MSSQL_LOCAL_PORT_END:-14499}"
+# Change this before creating instances. Existing containers keep their
+# original password until they are recreated via import.
+SA_PASSWORD="LocalMssql!2026"
+export SA_PASSWORD
+
+usage() {
+  cat <<'EOF'
+Local MSSQL Docker instance manager
+
+Usage:
+  mssql-local create <alias> <dump-file>  Create a new instance from a dump
+  mssql-local import <alias> <dump-file>  Recreate one alias from a new dump
+  mssql-local start <alias>               Start an existing instance
+  mssql-local stop <alias>                Stop an instance and preserve its data
+  mssql-local destroy <alias>             Delete an instance and its data volume
+  mssql-local status [alias]              List all instances or show one instance
+  mssql-local help                        Show this help
+
+Examples:
+  mssql-local create prod-june ./production.bak
+  mssql-local create test-data ./test.bak
+  mssql-local import prod-june ./new-production.bak
+  mssql-local stop prod-june
+  mssql-local start prod-june
+  mssql-local status
+
+Alias rules:
+  Use lowercase letters, numbers, dots, underscores, and hyphens.
+
+Data behavior:
+  create   Refuses to overwrite an existing alias.
+  import   Deletes only the selected alias's container and volume, then restores.
+  stop     Preserves the selected alias's volume.
+  destroy  Permanently deletes only the selected alias's container and volume.
+
+Connections bind only to 127.0.0.1. Ports are assigned automatically.
+The database name for newly created instances is the alias.
+EOF
+}
+
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
+
+require_tools() {
+  command -v docker >/dev/null || die "Docker is not installed."
+  command -v jq >/dev/null || die "jq is not installed."
+  command -v python3 >/dev/null || die "python3 is not installed."
+  docker info >/dev/null 2>&1 || die "Docker Desktop is not running."
+}
+
+validate_alias() {
+  [[ "${1:-}" =~ ^[a-z0-9][a-z0-9._-]*$ ]] ||
+    die "Invalid alias '$1'. Use lowercase letters, numbers, dots, underscores, and hyphens."
+}
+
+metadata_path() {
+  printf '%s/%s.json' "$INSTANCES_DIR" "$1"
+}
+
+absolute_path() {
+  local path="$1"
+  [[ -f "$path" ]] || die "Dump file not found: $path"
+  printf '%s/%s' "$(cd "$(dirname "$path")" && pwd -P)" "$(basename "$path")"
+}
+
+load_instance() {
+  local alias="$1" file
+  validate_alias "$alias"
+  file="$(metadata_path "$alias")"
+  [[ -f "$file" ]] || die "Alias '$alias' does not exist."
+
+  ALIAS="$alias"
+  CONTAINER_NAME="$(jq -r '.container' "$file")"
+  VOLUME_NAME="$(jq -r '.volume' "$file")"
+  HOST_PORT="$(jq -r '.port' "$file")"
+  DATABASE_NAME="$(jq -r '.database' "$file")"
+  DUMP_PATH="$(jq -r '.dump' "$file")"
+}
+
+write_metadata() {
+  local alias="$1" container="$2" volume="$3" port="$4" database="$5" dump="$6"
+  mkdir -p "$INSTANCES_DIR"
+  chmod 700 "$STATE_DIR" "$INSTANCES_DIR"
+  umask 077
+  jq -n \
+    --arg alias "$alias" \
+    --arg container "$container" \
+    --arg volume "$volume" \
+    --argjson port "$port" \
+    --arg database "$database" \
+    --arg dump "$dump" \
+    --arg image "$IMAGE" \
+    '{alias:$alias,container:$container,volume:$volume,port:$port,database:$database,dump:$dump,image:$image}' \
+    > "$(metadata_path "$alias")"
+}
+
+find_free_port() {
+  python3 - "$PORT_START" "$PORT_END" <<'PY'
+import socket
+import sys
+
+for port in range(int(sys.argv[1]), int(sys.argv[2]) + 1):
+    with socket.socket() as sock:
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        print(port)
+        raise SystemExit(0)
+raise SystemExit("No free localhost port found.")
+PY
+}
+
+sqlcmd() {
+  docker exec "$CONTAINER_NAME" /opt/mssql-tools18/bin/sqlcmd \
+    -S localhost -U sa -P "$SA_PASSWORD" -C -b "$@"
+}
+
+wait_for_sql() {
+  printf 'Waiting for SQL Server'
+  for _ in $(seq 1 90); do
+    if sqlcmd -Q 'SELECT 1' >/dev/null 2>&1; then
+      printf ' ready.\n'
+      return
+    fi
+    printf '.'
+    sleep 2
+  done
+  printf '\n' >&2
+  docker logs --tail 80 "$CONTAINER_NAME" >&2 || true
+  die "SQL Server did not become ready for alias '$ALIAS'."
+}
+
+escape_sql_literal() {
+  printf '%s' "${1//\'/\'\'}"
+}
+
+escape_sql_identifier() {
+  printf '%s' "${1//]/]]}"
+}
+
+create_container() {
+  docker volume create "$VOLUME_NAME" >/dev/null
+  docker run -d \
+    --name "$CONTAINER_NAME" \
+    --platform "$PLATFORM" \
+    --restart no \
+    --label mssql-local.managed=true \
+    --label "mssql-local.alias=$ALIAS" \
+    -e ACCEPT_EULA=Y \
+    -e MSSQL_PID=Developer \
+    -e MSSQL_SA_PASSWORD="$SA_PASSWORD" \
+    -p "127.0.0.1:${HOST_PORT}:1433" \
+    -v "${VOLUME_NAME}:/var/opt/mssql" \
+    "$IMAGE" >/dev/null
+}
+
+restore_dump() {
+  local dump="$1" file_list moves="" logical type index=0 extension db_identifier
+  docker cp "$dump" "$CONTAINER_NAME:/var/opt/mssql/backup.bak" >/dev/null
+  docker exec -u root "$CONTAINER_NAME" chown mssql:mssql /var/opt/mssql/backup.bak
+
+  file_list="$(sqlcmd -Q "SET NOCOUNT ON; RESTORE FILELISTONLY FROM DISK=N'/var/opt/mssql/backup.bak';" \
+    -W -h -1 -s '|' | tr -d '\r')"
+
+  while IFS='|' read -r logical _ type _; do
+    logical="$(printf '%s' "$logical" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    type="$(printf '%s' "$type" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [[ -n "$logical" && "$type" =~ ^[DLF]$ ]] || continue
+    index=$((index + 1))
+    case "$type" in
+      L) extension="ldf" ;;
+      D) extension=$([[ "$index" -eq 1 ]] && printf 'mdf' || printf 'ndf') ;;
+      *) extension="ndf" ;;
+    esac
+    moves+=", MOVE N'$(escape_sql_literal "$logical")' TO N'/var/opt/mssql/data/$(escape_sql_literal "$ALIAS")_${index}.${extension}'"
+  done <<< "$file_list"
+  [[ "$index" -gt 0 ]] || die "Could not determine logical files from dump."
+
+  db_identifier="$(escape_sql_identifier "$DATABASE_NAME")"
+  printf 'Restoring alias %s as database %s...\n' "$ALIAS" "$DATABASE_NAME"
+  sqlcmd -Q "
+RESTORE DATABASE [$db_identifier]
+  FROM DISK=N'/var/opt/mssql/backup.bak'
+  WITH REPLACE, RECOVERY, STATS=10$moves;
+"
+  docker exec "$CONTAINER_NAME" rm -f /var/opt/mssql/backup.bak
+}
+
+provision_instance() {
+  local dump="$1"
+  create_container
+  wait_for_sql
+  restore_dump "$dump"
+  write_metadata "$ALIAS" "$CONTAINER_NAME" "$VOLUME_NAME" "$HOST_PORT" "$DATABASE_NAME" "$dump"
+}
+
+create_instance() {
+  local alias="$1" dump="$2"
+  validate_alias "$alias"
+  [[ ! -e "$(metadata_path "$alias")" ]] || die "Alias '$alias' already exists. Use import to replace it."
+
+  ALIAS="$alias"
+  CONTAINER_NAME="mssql-local-$alias"
+  VOLUME_NAME="mssql-local-${alias}-data"
+  DATABASE_NAME="$alias"
+  DUMP_PATH="$(absolute_path "$dump")"
+  HOST_PORT="$(find_free_port)"
+  docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 &&
+    die "Container '$CONTAINER_NAME' already exists."
+
+  provision_instance "$DUMP_PATH"
+  show_one "$ALIAS"
+}
+
+import_instance() {
+  local alias="$1" dump
+  load_instance "$alias"
+  dump="$(absolute_path "$2")"
+  printf 'Recreating alias %s and deleting only its existing data volume...\n' "$ALIAS"
+  docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  docker volume rm "$VOLUME_NAME" >/dev/null 2>&1 || true
+  provision_instance "$dump"
+  show_one "$ALIAS"
+}
+
+container_state() {
+  local container="$1"
+  if docker container inspect "$container" >/dev/null 2>&1; then
+    docker inspect -f '{{.State.Status}}' "$container"
+  else
+    printf 'missing'
+  fi
+}
+
+show_one() {
+  load_instance "$1"
+  printf '\nAlias:     %s\n' "$ALIAS"
+  printf 'State:     %s\n' "$(container_state "$CONTAINER_NAME")"
+  printf 'Server:    127.0.0.1,%s\n' "$HOST_PORT"
+  printf 'Database:  %s\n' "$DATABASE_NAME"
+  printf 'Username:  sa\n'
+  printf 'Password:  %s\n' "$SA_PASSWORD"
+  printf 'Dump:      %s\n' "$DUMP_PATH"
+  printf 'Container: %s\n' "$CONTAINER_NAME"
+  printf 'Volume:    %s\n' "$VOLUME_NAME"
+}
+
+show_all() {
+  local file alias container port database dump state found=0
+  printf '%-22s %-10s %-8s %-22s %s\n' "ALIAS" "STATE" "PORT" "DATABASE" "DUMP"
+  printf '%-22s %-10s %-8s %-22s %s\n' "-----" "-----" "----" "--------" "----"
+  shopt -s nullglob
+  for file in "$INSTANCES_DIR"/*.json; do
+    found=1
+    alias="$(jq -r '.alias' "$file")"
+    container="$(jq -r '.container' "$file")"
+    port="$(jq -r '.port' "$file")"
+    database="$(jq -r '.database' "$file")"
+    dump="$(jq -r '.dump' "$file")"
+    state="$(container_state "$container")"
+    printf '%-22s %-10s %-8s %-22s %s\n' "$alias" "$state" "$port" "$database" "$(basename "$dump")"
+  done
+  [[ "$found" -eq 1 ]] || printf '(no managed instances)\n'
+}
+
+start_instance() {
+  load_instance "$1"
+  docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 ||
+    die "Container for alias '$ALIAS' is missing. Use import to recreate it."
+  docker start "$CONTAINER_NAME" >/dev/null
+  wait_for_sql
+  show_one "$ALIAS"
+}
+
+stop_instance() {
+  load_instance "$1"
+  if docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+    docker stop "$CONTAINER_NAME" >/dev/null
+    printf "Stopped alias '%s'. Its data volume was preserved.\n" "$ALIAS"
+  else
+    die "Container for alias '$ALIAS' is missing."
+  fi
+}
+
+destroy_instance() {
+  load_instance "$1"
+  docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  docker volume rm "$VOLUME_NAME" >/dev/null 2>&1 || true
+  rm -f "$(metadata_path "$ALIAS")"
+  printf "Destroyed alias '%s' and its data volume.\n" "$ALIAS"
+}
+
+command="${1:-help}"
+case "$command" in
+  help|-h|--help)
+    usage
+    exit 0
+    ;;
+esac
+
+mkdir -p "$INSTANCES_DIR"
+chmod 700 "$STATE_DIR" "$INSTANCES_DIR"
+require_tools
+
+case "$command" in
+  create)
+    [[ "$#" -eq 3 ]] || die "Usage: mssql-local create <alias> <dump-file>"
+    create_instance "$2" "$3"
+    ;;
+  import)
+    [[ "$#" -eq 3 ]] || die "Usage: mssql-local import <alias> <dump-file>"
+    import_instance "$2" "$3"
+    ;;
+  start)
+    [[ "$#" -eq 2 ]] || die "Usage: mssql-local start <alias>"
+    start_instance "$2"
+    ;;
+  stop)
+    [[ "$#" -eq 2 ]] || die "Usage: mssql-local stop <alias>"
+    stop_instance "$2"
+    ;;
+  destroy)
+    [[ "$#" -eq 2 ]] || die "Usage: mssql-local destroy <alias>"
+    destroy_instance "$2"
+    ;;
+  status)
+    if [[ "$#" -eq 1 ]]; then
+      show_all
+    elif [[ "$#" -eq 2 ]]; then
+      show_one "$2"
+    else
+      die "Usage: mssql-local status [alias]"
+    fi
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
